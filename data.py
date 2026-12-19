@@ -15,6 +15,8 @@ OUTPUT Plant_Analysis_<MONTH>.xlsx (written by this script)
                          availability, rank and an automatic remark
     Daily_Analysis       day x plant
     Hourly_Data          hour x plant, only hours in which the plant was working
+    Loss_Analysis        day x plant: late start, breakdown, plant-unavailable and grid-unavailable
+                         time and generation loss, on a GHI basis and (where IR exists) an IR basis
     Working_Hours        day x plant matrix of working hours
     Generation_Matrix    day x plant matrix of generation
     Data_Issues          spikes removed, plants without data, coverage notes
@@ -26,6 +28,18 @@ Definitions
     PR (GHI)= generation / (capacity x GHI)              GHI = sum of 15-min GHI (kWh/m2)
     Working interval = generation > WORKING_PCT x capacity x 0.25 h   (default 1 % of rated)
     Working hours    = working intervals x 0.25
+    Sun window       intervals with irradiance >= SUN_MIN_KW_M2 (GHI basis, and IR basis if IR exists)
+    Down interval    sun is up, generation is known, but the plant is not working
+    Late start       down intervals BEFORE the first working interval of the day, only if there are
+                     more than LATE_TOL_INTERVALS of them (a 15-min start-up gap is normal)
+    Other downtime   down intervals between the first and last working interval, and after the last
+                     one if longer than the tolerance. A day with no generation at all = all down.
+    Cause            checked per down interval:  grid availability < 100  -> grid unavailable loss
+                                                 else plant availability < 100 -> plant unavailable loss
+                                                 else (both 100, or not reported) -> breakdown
+    Loss             expected - actual per down interval, expected = reference PR x capacity x
+                     irradiance of that interval; reference PR = REF_PR_QUANTILE of the plant's
+                     daily PR on complete days
     Plant totals use COMPLETE days only; a partial last day is shown in Daily_Analysis but kept
     out of the plant totals so CUF is not understated.
 """
@@ -54,6 +68,9 @@ WORKING_PCT = 0.01                      # working interval = > 1 % of rated outp
 DATA_END_MIN_KWH = 1.0                  # all-plant energy needed to call an interval "real data"
 PARTIAL_BEFORE = "17:30"                # last reading before this time -> partial day
 LATE_SUN = "16:30"                      # irradiance that ends after this time ended its day normally
+SUN_MIN_KW_M2 = 0.05                    # irradiance (kW/m2) from which the sun counts as "up"
+LATE_TOL_INTERVALS = 1                  # a start / stop gap of up to 1 interval (15 min) is normal
+REF_PR_QUANTILE = 0.90                  # reference PR = this quantile of the plant's daily PR
 
 
 # ================================= HELPERS =================================
@@ -150,6 +167,82 @@ def matrix(daily, col, plants, total_label):
     out = m.reset_index()
     total = {"Date": "Total"} | {c: m[c].sum() for c in m.columns}
     return pd.concat([out, pd.DataFrame([total])], ignore_index=True)
+
+
+def loss_days(times, gen, irr, ghi, ir, pa, ga, work, cap_p, ref):
+    """Late start / breakdown / availability losses for ONE plant on ONE irradiance basis.
+    All arrays run over every interval; returns {day: metrics}."""
+    days = times.normalize().values
+    exp = ref * cap_p * irr                              # expected kWh per interval
+    sun = np.nan_to_num(irr, nan=0.0) / H >= SUN_MIN_KW_M2
+    down = sun & ~np.isnan(gen) & ~work
+    loss = np.clip(exp - np.nan_to_num(gen), 0, None)
+    out = {}
+    with np.errstate(invalid="ignore"):
+        for day in np.unique(days):
+            s = np.flatnonzero(days == day)
+            w, d, su = work[s], down[s], sun[s]
+            pos = np.arange(len(s))
+            none = np.zeros(len(s), dtype=bool)
+            if w.any():
+                fw, lw = pos[w][0], pos[w][-1]
+                lead, trail = d & (pos < fw), d & (pos > lw)
+                mid = d & (pos > fw) & (pos < lw)
+                late = lead.sum() > LATE_TOL_INTERVALS
+                keep = mid | (lead if late else none) | (trail if trail.sum() > LATE_TOL_INTERVALS else none)
+                late_m = lead if late else none
+            else:
+                fw, keep, late_m = None, d.copy(), none
+            gc = keep & (ga[s] < 100)
+            pc = keep & ~gc & (pa[s] < 100)
+            bc = keep & ~gc & ~pc
+            lv = loss[s]
+            tot = (lambda m: float(lv[m].sum()) if ref == ref else np.nan)
+            late_ir = ir[s][late_m]
+            late_pa, late_ga = pa[s][late_m], ga[s][late_m]
+            out[day] = {
+                "sun_h": su.sum() * H,
+                "sun_start": times[s][su][0] if su.any() else None,
+                "gen_start": times[s][fw] if fw is not None else None,
+                "no_gen": (not w.any()) and bool(su.any()),
+                "late_h": late_m.sum() * H,
+                "late_loss": tot(late_m),
+                "late_ghi": float(ghi[s][late_m].sum()) if late_m.any() else np.nan,
+                "late_ir": float(np.nansum(late_ir)) if late_m.any() and not np.isnan(late_ir).all() else np.nan,
+                "late_pa": float(np.nanmean(late_pa)) if late_m.any() and not np.isnan(late_pa).all() else np.nan,
+                "late_ga": float(np.nanmean(late_ga)) if late_m.any() and not np.isnan(late_ga).all() else np.nan,
+                "bd_h": bc.sum() * H, "bd_loss": tot(bc),
+                "pl_h": pc.sum() * H, "pl_loss": tot(pc),
+                "gr_h": gc.sum() * H, "gr_loss": tot(gc),
+                "down_h": keep.sum() * H, "tot_loss": tot(keep),
+                "no_avail": bool((keep & np.isnan(pa[s]) & np.isnan(ga[s])).any()),
+            }
+    return out
+
+
+def make_remark(m):
+    """Plain-English remark for one plant-day (GHI basis)."""
+    parts = []
+    if m["no_gen"]:
+        parts.append(f"No generation all day ({m['sun_h']:.2f} h of sun)")
+    if m["late_h"] > 0:
+        txt = (f"Late start {m['late_h']:.2f} h (GHI from {m['sun_start']:%H:%M}, "
+               f"generation from {m['gen_start']:%H:%M})")
+        notes = []
+        if m["late_ga"] == m["late_ga"] and m["late_ga"] < 100:
+            notes.append(f"grid availability {m['late_ga']:.0f}%")
+        if m["late_pa"] == m["late_pa"] and m["late_pa"] < 100:
+            notes.append(f"plant availability {m['late_pa']:.0f}%")
+        parts.append(txt + (" - " + ", ".join(notes) if notes else ""))
+    if m["bd_h"] > 0:
+        parts.append(f"Breakdown {m['bd_h']:.2f} h (plant and grid available)")
+    if m["pl_h"] > 0:
+        parts.append(f"Plant unavailable {m['pl_h']:.2f} h")
+    if m["gr_h"] > 0:
+        parts.append(f"Grid unavailable {m['gr_h']:.2f} h")
+    if m["no_avail"]:
+        parts.append("availability not reported, counted as breakdown")
+    return ". ".join(parts)
 
 
 # ================================== MAIN ===================================
@@ -255,8 +348,92 @@ def main():
     daily["Co_Plant"] = daily["Co_Plant"].astype(str)
     daily_cols = ["Date", "Co_Plant", "Plant Name", "Region", "Plant Capacity (kWp)", "Generation (kWh)",
                   "Yield (kWh/kWp)", "CUF", "IR (kWh/m2)", "PR - IR", "GHI (kWh/m2)", "PR - GHI",
-                  "Working Hours", "First Generation", "Last Generation", "Plant Avail (%)",
-                  "Grid Avail (%)", "Day Status"]
+                  "Working Hours", "First Generation", "Last Generation", "Late Start Time (h)",
+                  "GHI in Late Start (kWh/m2)", "IR in Late Start (kWh/m2)", "Late Start Loss (kWh)",
+                  "Plant Avail (%)", "Grid Avail (%)", "Day Status", "Remark"]
+
+    # ---- 4b. late start, breakdown and availability losses --------------------
+    complete_days = [d_ for d_ in G.index if not (d_ == last_day and partial)]
+    bases = {}
+    for key, irr_df, daily_irr in (("g", ghi, GH), ("i", ir, IR)):
+        ref = {}
+        for p in plants:
+            pr_d = G.loc[complete_days, p] / (cap[p] * daily_irr.loc[complete_days, p].where(daily_irr.loc[complete_days, p] > 0))
+            pr_d = pr_d[G.loc[complete_days, p] > 0].dropna()
+            ref[p] = float(pr_d.quantile(REF_PR_QUANTILE)) if len(pr_d) else np.nan
+        bases[key] = (irr_df, ref)
+    lrows = []
+    for p in plants:
+        per = {}
+        for key, (irr_df, ref) in bases.items():
+            if not irr_df[p].notna().any():
+                continue                                  # no IR sensor -> no IR basis
+            per[key] = loss_days(idx, gen[p].values, irr_df[p].values, ghi[p].values, ir[p].values,
+                                 pav[p].values, gav[p].values, work[p].values, cap[p], ref[p])
+        for day in per.get("g", {}):
+            r = {"Date": pd.Timestamp(day), "Co_Plant": p}
+            for key, res in per.items():
+                for k, v in res[day].items():
+                    r[f"{key}_{k}"] = v
+            r["Remark"] = make_remark(per["g"][day])
+            lrows.append(r)
+    L = pd.DataFrame(lrows)
+    daily = daily.merge(L[["Date", "Co_Plant", "g_late_h", "g_late_ghi", "g_late_ir", "g_late_loss", "Remark"]],
+                        on=["Date", "Co_Plant"], how="left").rename(columns={
+        "g_late_h": "Late Start Time (h)", "g_late_ghi": "GHI in Late Start (kWh/m2)",
+        "g_late_ir": "IR in Late Start (kWh/m2)", "g_late_loss": "Late Start Loss (kWh)"})
+    daily["Co_Plant"] = pd.Categorical(daily["Co_Plant"], categories=order, ordered=True)
+    daily = daily.sort_values(["Date", "Co_Plant"]).reset_index(drop=True)
+    daily["Co_Plant"] = daily["Co_Plant"].astype(str)
+
+    # Loss_Analysis sheet (one row per plant-day)
+    la = L.merge(daily[["Date", "Co_Plant", "Plant Name", "Region", "Plant Capacity (kWp)",
+                        "Generation (kWh)", "Day Status"]], on=["Date", "Co_Plant"])
+    la = la.rename(columns={"Generation (kWh)": "Day Generation (kWh)"})
+    for key, lab in (("g", "GHI"), ("i", "IR")):
+        if f"{key}_sun_h" not in la:
+            continue
+        la[f"Total Working Hours by {lab} (h)"] = la[f"{key}_sun_h"]
+        la[f"{lab} Start"] = la[f"{key}_sun_start"].map(to_time)
+        la[f"Late Start Time - {lab} (h)"] = la[f"{key}_late_h"]
+        la[f"Late Start Loss - {lab} (kWh)"] = la[f"{key}_late_loss"]
+        la[f"Total Breakdown Time - {lab} (h)"] = la[f"{key}_bd_h"]
+        la[f"Breakdown Loss - {lab} (kWh)"] = la[f"{key}_bd_loss"]
+        la[f"Plant Unavail Time - {lab} (h)"] = la[f"{key}_pl_h"]
+        la[f"Plant Unavail Loss - {lab} (kWh)"] = la[f"{key}_pl_loss"]
+        la[f"Grid Unavail Time - {lab} (h)"] = la[f"{key}_gr_h"]
+        la[f"Grid Unavail Loss - {lab} (kWh)"] = la[f"{key}_gr_loss"]
+        la[f"Total Downtime - {lab} (h)"] = la[f"{key}_down_h"]
+        la[f"Total Loss - {lab} (kWh)"] = la[f"{key}_tot_loss"]
+        la[f"Day Gen + Breakdown Loss - {lab} (kWh)"] = la["Day Generation (kWh)"] + la[f"{key}_bd_loss"]
+        la[f"Day Gen + Total Loss - {lab} (kWh)"] = la["Day Generation (kWh)"] + la[f"{key}_tot_loss"]
+    la["Generation Start"] = la["g_gen_start"].map(to_time)
+    la["GHI in Late Start (kWh/m2)"] = la["g_late_ghi"]
+    la["IR in Late Start (kWh/m2)"] = la["g_late_ir"]
+    la["Plant Avail in Late Start (%)"] = la["g_late_pa"]
+    la["Grid Avail in Late Start (%)"] = la["g_late_ga"]
+    la["Co_Plant"] = pd.Categorical(la["Co_Plant"], categories=order, ordered=True)
+    la = la.sort_values(["Date", "Co_Plant"]).reset_index(drop=True)
+    la["Co_Plant"] = la["Co_Plant"].astype(str)
+    la_cols = ["Date", "Plant Name", "Co_Plant", "Region", "Plant Capacity (kWp)", "Day Generation (kWh)", "Day Status"]
+    for lab in ("GHI", "IR"):
+        if f"Total Working Hours by {lab} (h)" not in la:
+            continue
+        la_cols += [f"Total Working Hours by {lab} (h)", f"{lab} Start"]
+        if lab == "GHI":
+            la_cols += ["Generation Start"]
+        la_cols += [f"Late Start Time - {lab} (h)"]
+        if lab == "GHI":
+            la_cols += ["GHI in Late Start (kWh/m2)", "IR in Late Start (kWh/m2)"]
+        la_cols += [f"Late Start Loss - {lab} (kWh)"]
+        if lab == "GHI":
+            la_cols += ["Plant Avail in Late Start (%)", "Grid Avail in Late Start (%)"]
+        la_cols += [f"Total Breakdown Time - {lab} (h)", f"Breakdown Loss - {lab} (kWh)",
+                    f"Plant Unavail Time - {lab} (h)", f"Plant Unavail Loss - {lab} (kWh)",
+                    f"Grid Unavail Time - {lab} (h)", f"Grid Unavail Loss - {lab} (kWh)",
+                    f"Total Downtime - {lab} (h)", f"Total Loss - {lab} (kWh)",
+                    f"Day Gen + Breakdown Loss - {lab} (kWh)", f"Day Gen + Total Loss - {lab} (kWh)"]
+    la_cols += ["Remark"]
 
     # ---- 5. hourly data (working hours only) ---------------------------------
     HG = gen.groupby(hour).sum(min_count=1)
@@ -310,7 +487,18 @@ def main():
         good = f[(f["Generation (kWh)"] > 0) & f["PR - GHI"].notna()]
         zero_days = f.loc[f["Generation (kWh)"].fillna(0) <= 0, "Date"]
         peak_kw = gen[p].max() / H
+        lf = L[(L.Co_Plant == p) & L.Date.isin(f.Date)]
+        tot_loss = lf["g_tot_loss"].sum()
         r.update({
+            "Late Start Days": int((lf["g_late_h"] > 0).sum()),
+            "Total Late Start Time (h)": lf["g_late_h"].sum(),
+            "Late Start Loss (kWh)": lf["g_late_loss"].sum(),
+            "Breakdown Time (h)": lf["g_bd_h"].sum(),
+            "Breakdown Loss (kWh)": lf["g_bd_loss"].sum(),
+            "Plant Unavail Loss (kWh)": lf["g_pl_loss"].sum(),
+            "Grid Unavail Loss (kWh)": lf["g_gr_loss"].sum(),
+            "Total Loss (kWh)": tot_loss,
+            "Loss % of Potential": tot_loss / (gen_t + tot_loss) if (gen_t + tot_loss) > 0 else np.nan,
             "Days Analysed": days,
             "Generation (kWh)": gen_t,
             "Avg Daily Generation (kWh)": gen_t / days if days else np.nan,
@@ -342,6 +530,8 @@ def main():
             notes.append(f"Zero generation on {lst}" + (f" and {len(zero_days) - 5} more" if len(zero_days) > 5 else "") + ".")
         if r["Spikes Removed"]:
             notes.append(f"{r['Spikes Removed']} spike / negative reading(s) removed.")
+        if r["Late Start Days"]:
+            notes.append(f"Late start on {r['Late Start Days']} day(s), {r['Total Late Start Time (h)']:.2f} h in total.")
         if not ir[p].notna().any():
             notes.append("No IR data.")
         if not pav[p].notna().any():
@@ -354,7 +544,9 @@ def main():
                "Avg Daily Generation (kWh)", "Yield (kWh/kWp)", "Avg Daily Yield (kWh/kWp)", "CUF",
                "IR (kWh/m2)", "PR - IR", "GHI (kWh/m2)", "PR - GHI", "PR - GHI Rank", "Best Day",
                "Best Day PR - GHI", "Worst Day", "Worst Day PR - GHI", "Zero-Generation Days",
-               "Total Working Hours", "Avg Working Hours / Day", "Typical Start", "Typical Stop",
+               "Late Start Days", "Total Late Start Time (h)", "Late Start Loss (kWh)", "Breakdown Time (h)",
+               "Breakdown Loss (kWh)", "Plant Unavail Loss (kWh)", "Grid Unavail Loss (kWh)", "Total Loss (kWh)",
+               "Loss % of Potential", "Total Working Hours", "Avg Working Hours / Day", "Typical Start", "Typical Stop",
                "Peak Power (kW)", "Peak Power (% of capacity)", "Plant Avail (%)", "Grid Avail (%)",
                "Spikes Removed", "Remark"]
     plant_wise = plant_wise.reindex(columns=pw_cols)
@@ -372,7 +564,21 @@ def main():
            "Timestamp": "dd-mm-yyyy hh:mm", "PR - GHI Rank": "0", "Best Day": "dd-mm-yyyy",
            "Worst Day": "dd-mm-yyyy", "Best Day PR - GHI": "0.0%", "Worst Day PR - GHI": "0.0%",
            "Zero-Generation Days": "0", "Typical Start": "hh:mm", "Typical Stop": "hh:mm",
-           "Peak Power (kW)": "#,##0.0", "Peak Power (% of capacity)": "0.0%", "Spikes Removed": "0"}
+           "Peak Power (kW)": "#,##0.0", "Peak Power (% of capacity)": "0.0%", "Spikes Removed": "0",
+           "Late Start Time (h)": "0.00", "GHI in Late Start (kWh/m2)": "0.000", "IR in Late Start (kWh/m2)": "0.000",
+           "Late Start Loss (kWh)": "#,##0.00", "Late Start Days": "0", "Total Late Start Time (h)": "0.00",
+           "Breakdown Time (h)": "0.00", "Breakdown Loss (kWh)": "#,##0.00", "Plant Unavail Loss (kWh)": "#,##0.00",
+           "Grid Unavail Loss (kWh)": "#,##0.00", "Total Loss (kWh)": "#,##0.00", "Loss % of Potential": "0.0%",
+           "Day Generation (kWh)": "#,##0.00", "Generation Start": "hh:mm", "GHI Start": "hh:mm", "IR Start": "hh:mm",
+           "Plant Avail in Late Start (%)": "0.0", "Grid Avail in Late Start (%)": "0.0"}
+    for lab_ in ("GHI", "IR"):
+        for name_ in ("Total Working Hours by {} (h)", "Late Start Time - {} (h)", "Total Breakdown Time - {} (h)",
+                      "Plant Unavail Time - {} (h)", "Grid Unavail Time - {} (h)", "Total Downtime - {} (h)"):
+            fmt[name_.format(lab_)] = "0.00"
+        for name_ in ("Late Start Loss - {} (kWh)", "Breakdown Loss - {} (kWh)", "Plant Unavail Loss - {} (kWh)",
+                      "Grid Unavail Loss - {} (kWh)", "Total Loss - {} (kWh)", "Day Gen + Breakdown Loss - {} (kWh)",
+                      "Day Gen + Total Loss - {} (kWh)"):
+            fmt[name_.format(lab_)] = "#,##0.00"
     head_fill = PatternFill("solid", fgColor="1F4E78")
 
     def write(xw, sheet, df, title, note, row0=0, formats=None, freeze=True):
@@ -407,7 +613,13 @@ def main():
                    "Complete days only. PR = generation / (capacity x irradiation). Rank 1 = highest PR - GHI.")
         ws.column_dimensions["Z"].width = 12
         ws.column_dimensions[get_column_letter(len(pw_cols))].width = 70
-        write(xw, "Daily_Analysis", daily[daily_cols], f"Daily analysis - {MONTH}", note)
+        ws = write(xw, "Daily_Analysis", daily[daily_cols], f"Daily analysis - {MONTH}", note)
+        ws.column_dimensions[get_column_letter(len(daily_cols))].width = 70
+        ws = write(xw, "Loss_Analysis", la[la_cols], f"Late start, breakdown and availability losses - {MONTH}",
+                   f"Sun window = irradiance >= {SUN_MIN_KW_M2} kW/m2. Breakdown = plant not working while plant AND grid availability are 100%. "
+                   "Plant / Grid Unavail = same, but availability < 100%. Late start = no generation before the first working interval "
+                   f"(gap > {LATE_TOL_INTERVALS * 15} min). Loss = reference PR x capacity x irradiance of the lost intervals.")
+        ws.column_dimensions[get_column_letter(len(la_cols))].width = 90
         write(xw, "Hourly_Data", hourly, f"Hourly data, plant working hours only - {MONTH}",
               f"Only hours with at least one working interval (> {WORKING_PCT:.0%} of rated output in 15 min). Hour = timestamp hour.")
         for sheet, df, ttl, nt in (("Working_Hours", wh_out, "Plant working hours, day wise",
@@ -440,6 +652,10 @@ def main():
     print(f"Plants with data: {len(plants)} of {len(order)} | spikes removed: {len(issues['spikes'])} "
           f"| unmapped columns: {len(set(issues['unmapped']))}")
     print(f"Daily rows: {len(daily)} | hourly rows: {len(hourly)} | total generation: {daily['Generation (kWh)'].sum():,.0f} kWh")
+    cl = L[L.Date.isin(full.Date.unique())]
+    print(f"Complete days, GHI basis: late start {int((cl.g_late_h > 0).sum())} plant-days ({cl.g_late_loss.sum():,.0f} kWh), "
+          f"breakdown {cl.g_bd_h.sum():.1f} h ({cl.g_bd_loss.sum():,.0f} kWh), plant unavailable {cl.g_pl_loss.sum():,.0f} kWh, "
+          f"grid unavailable {cl.g_gr_loss.sum():,.0f} kWh")
     ranked = plant_wise.dropna(subset=["PR - GHI"]).sort_values("PR - GHI", ascending=False)
     if len(ranked):
         print("Highest PR - GHI:", ", ".join(f"{a} {b:.1%}" for a, b in zip(ranked.Co_Plant[:3], ranked["PR - GHI"][:3])))
@@ -449,3 +665,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+print("Done.")    
